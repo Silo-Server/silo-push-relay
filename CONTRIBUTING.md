@@ -40,8 +40,8 @@ pnpm exec wrangler deploy --dry-run
 ```
 
 Add focused Vitest coverage for changes to routes, validation, provider response
-mapping, quotas, idempotency, or Durable Object alarms. A pull request that
-changes the API should include representative request and response examples.
+mapping, quotas, idempotency, or Durable Object alarms. For API changes,
+include redacted request and response examples. Link any related issue.
 
 ## Open the pull request
 
