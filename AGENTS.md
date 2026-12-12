@@ -40,16 +40,6 @@ idempotency and alarms in `test/*.test.ts`.
   only the narrowly scoped deployment token and account ID through the
   branch-selected GitHub `development` or `production` environment.
 
-## Pull requests
-
-Open a PR only when requested. Split changes that can ship separately.
-Use a Conventional Commit title and explain the problem, fix and verification
-in plain language. Follow [CONTRIBUTING.md](CONTRIBUTING.md) for evidence
-and end with the AI disclosure, including exact model, harness and tools.
-Keep private data and PR media out of git.
-Include privacy, delivery and configuration risks, issue links and redacted
-request and response examples.
-
-When asked to monitor a PR, use the host's watch mechanism. Verify new
-feedback against the current head. Fix confirmed issues, explain dismissals
-and check outstanding reviews as well as CI before handing back.
+For protocol, storage, privacy, quota, deployment or behavior changes,
+check [coordination requirements](CONTRIBUTING.md#before-you-start).
+For an authorized PR, follow [submission](CONTRIBUTING.md#open-the-pull-request).
