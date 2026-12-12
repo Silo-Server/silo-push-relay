@@ -25,6 +25,18 @@ const FCM_RETRY_TOKEN = "C".repeat(140);
 const FCM_CONFIGURATION_TOKEN = "D".repeat(140);
 const FCM_EXPIRED_AUTH_TOKEN = "E".repeat(140);
 
+// Miniflare resets each binding on a wall-clock boundary. If a burst was
+// split across windows, repeat it once with a fresh key. A miss within a
+// single window must still fail the test.
+async function limitBurst(period: 10 | 60, run: () => Promise<Response>): Promise<Response> {
+  const window = () => Math.floor(Date.now() / (period * 1000));
+  const start = window();
+  const response = await run();
+  if (response.status !== 200 || window() === start) return response;
+  await response.body?.cancel();
+  return run();
+}
+
 interface ErrorEnvelope {
   error: {
     code: string;
@@ -858,63 +870,69 @@ describe("relay worker", () => {
   });
 
   it("enforces Cloudflare registration, deployment, and device limits", async () => {
-    const registrationClient = "198.51.100.10";
-    for (let registration = 0; registration < 10; registration += 1) {
-      expect((await register({}, registrationClient)).deployment_id).not.toBe("");
-    }
-    const registrationLimited = await SELF.fetch(
-      "https://relay.test/v1/deployments/register",
-      {
-        method: "POST",
-        headers: {
-          "cf-connecting-ip": registrationClient,
-          "content-type": "application/json",
+    const registrationLimited = await limitBurst(60, async () => {
+      const registrationClient = crypto.randomUUID();
+      for (let registration = 0; registration < 10; registration += 1) {
+        expect((await register({}, registrationClient)).deployment_id).not.toBe("");
+      }
+      return SELF.fetch(
+        "https://relay.test/v1/deployments/register",
+        {
+          method: "POST",
+          headers: {
+            "cf-connecting-ip": registrationClient,
+            "content-type": "application/json",
+          },
+          body: "{}",
         },
-        body: "{}",
-      },
-    );
+      );
+    });
     expect(registrationLimited.status).toBe(429);
     expect(registrationLimited.headers.get("retry-after")).toBe("60");
     expect((await registrationLimited.json<ErrorEnvelope>()).error.code).toBe(
       "registration_rate_limited",
     );
 
-    const deploymentRegistration = await register();
-    for (let request = 0; request < 1_000; request += 1) {
-      expect(
-        (await env.DEPLOYMENT_RATE_LIMITER.limit({ key: deploymentRegistration.deployment_id }))
-          .success,
-      ).toBe(true);
-    }
-    const deploymentLimited = await send(
-      deploymentRegistration.api_key,
-      crypto.randomUUID(),
-      appleRequest("1".repeat(64)),
-    );
+    const deploymentLimited = await limitBurst(10, async () => {
+      const deploymentRegistration = await register();
+      for (let request = 0; request < 1_000; request += 1) {
+        expect(
+          (await env.DEPLOYMENT_RATE_LIMITER.limit({ key: deploymentRegistration.deployment_id }))
+            .success,
+        ).toBe(true);
+      }
+      return send(
+        deploymentRegistration.api_key,
+        crypto.randomUUID(),
+        appleRequest("1".repeat(64)),
+      );
+    });
     expect(deploymentLimited.status).toBe(429);
     expect(deploymentLimited.headers.get("retry-after")).toBe("10");
     expect((await deploymentLimited.json<ErrorEnvelope>()).error.code).toBe(
       "deployment_rate_limited",
     );
 
-    const deviceRegistration = await register();
-    const deviceToken = "2".repeat(64);
-    for (let delivery = 0; delivery < 30; delivery += 1) {
-      expect(
-        (
-          await send(
-            deviceRegistration.api_key,
-            crypto.randomUUID(),
-            appleRequest(deviceToken),
-          )
-        ).status,
-      ).toBe(200);
-    }
-    const deviceLimited = await send(
-      deviceRegistration.api_key,
-      crypto.randomUUID(),
-      appleRequest(deviceToken),
-    );
+    const deviceLimited = await limitBurst(60, async () => {
+      const deviceRegistration = await register();
+      const deviceToken = "2".repeat(64);
+      for (let delivery = 0; delivery < 30; delivery += 1) {
+        expect(
+          (
+            await send(
+              deviceRegistration.api_key,
+              crypto.randomUUID(),
+              appleRequest(deviceToken),
+            )
+          ).status,
+        ).toBe(200);
+      }
+      return send(
+        deviceRegistration.api_key,
+        crypto.randomUUID(),
+        appleRequest(deviceToken),
+      );
+    });
     expect(deviceLimited.status).toBe(429);
     expect(deviceLimited.headers.get("retry-after")).toBe("60");
     expect((await deviceLimited.json<ErrorEnvelope>()).error.code).toBe(
@@ -1276,14 +1294,16 @@ describe("relay worker", () => {
   });
 
   it("shares device rate limits across a hashed FCM token", async () => {
-    const registration = await register();
-    const deviceToken = `${"F".repeat(139)}1`;
-    for (let delivery = 0; delivery < 30; delivery += 1) {
-      expect(
-        (await sendFcm(registration.api_key, crypto.randomUUID(), fcmRequest(deviceToken))).status,
-      ).toBe(200);
-    }
-    const limited = await sendFcm(registration.api_key, crypto.randomUUID(), fcmRequest(deviceToken));
+    const limited = await limitBurst(60, async () => {
+      const registration = await register();
+      const deviceToken = `${"F".repeat(139)}1`;
+      for (let delivery = 0; delivery < 30; delivery += 1) {
+        expect(
+          (await sendFcm(registration.api_key, crypto.randomUUID(), fcmRequest(deviceToken))).status,
+        ).toBe(200);
+      }
+      return sendFcm(registration.api_key, crypto.randomUUID(), fcmRequest(deviceToken));
+    });
     expect(limited.status).toBe(429);
     expect((await limited.json<ErrorEnvelope>()).error.code).toBe("device_rate_limited");
   });
@@ -1524,4 +1544,28 @@ it.each([
   const response = await worker.fetch(new Request("https://relay.test/readyz"), { ...env, [name]: value });
   expect(response.status).toBe(503);
   expect(await response.json()).toEqual({ status: "not_ready", reason });
+});
+
+it("keeps outcomes from a shorter retention setting until the replay window closes", async () => {
+  const registration = await register();
+  const key = crypto.randomUUID();
+  const body = appleRequest();
+  const original = await send(registration.api_key, key, body);
+  expect(original.status).toBe(200);
+  const stub = env.DEPLOYMENTS.getByName(registration.deployment_id);
+  await runInDurableObject(stub, async (instance, state) => {
+    const now = Math.floor(Date.now() / 1000);
+    const updated = now - 7200;
+    state.storage.sql.exec(
+      "UPDATE idempotency SET created_at = ?, updated_at = ?, cleanup_at = ? WHERE key = ?",
+      updated, updated, updated + 3600, key,
+    );
+    await state.storage.deleteAlarm();
+    await instance.alarm();
+    const rows = state.storage.sql.exec("SELECT cleanup_at FROM idempotency WHERE key = ?", key).toArray();
+    expect(rows).toEqual([{ cleanup_at: updated + 86_400 }]);
+    expect(await state.storage.getAlarm()).toBeGreaterThanOrEqual((updated + 86_400) * 1000);
+  });
+  const replay = await send(registration.api_key, key, body);
+  expect(await replay.text()).toBe(await original.text());
 });

@@ -69,7 +69,9 @@ Set `IDEMPOTENCY_RETENTION_SECONDS` to at least `86400` in each Wrangler
 environment. Earlier builds accepted overrides as low as 60 seconds. Raise
 any shorter setting before upgrading. The sender can replay for up to
 23 hours and 55 minutes, so an earlier deletion could allow another push.
-Increasing retention cannot restore rows that have already been deleted.
+At cleanup, the relay extends shorter deadlines to at least 24 hours from
+the last update. Longer deadlines stay in effect. Increasing retention
+cannot restore rows that have already been deleted.
 
 To look up a retained result, retry with the original key and fields, even
 if an earlier relay accepted just one routing ID. A matching recorded result

@@ -511,15 +511,28 @@ export class DeploymentObject extends DurableObject<Env> {
 
   private cleanup(now: number): void {
     const retention = this.retentionSeconds();
-    this.deleteInBatches(
-      `DELETE FROM idempotency
-       WHERE key IN (
-         SELECT key FROM idempotency
-         WHERE cleanup_at <= ?
-         LIMIT ${CLEANUP_BATCH_SIZE}
-       )`,
-      now,
-    );
+    // Repair deadlines written by older, shorter retention settings as they
+    // come due. Limit the indexed candidate set before filtering on updated_at
+    // so an upgrade never requires a full ledger scan on activation.
+    const due = `SELECT key FROM idempotency WHERE cleanup_at <= ?
+                 ORDER BY cleanup_at LIMIT ${CLEANUP_BATCH_SIZE}`;
+    const cutoff = now - MIN_RETENTION_SECONDS;
+    for (let batch = 0; batch < CLEANUP_MAX_BATCHES; batch += 1) {
+      const deleted = this.ctx.storage.sql.exec(
+        `DELETE FROM idempotency WHERE key IN (${due}) AND updated_at <= ?`,
+        now,
+        cutoff,
+      ).rowsWritten;
+      if (deleted >= CLEANUP_BATCH_SIZE) continue;
+      const extended = this.ctx.storage.sql.exec(
+        `UPDATE idempotency SET cleanup_at = updated_at + ?
+         WHERE key IN (${due}) AND updated_at > ?`,
+        MIN_RETENTION_SECONDS,
+        now,
+        cutoff,
+      ).rowsWritten;
+      if (deleted + extended < CLEANUP_BATCH_SIZE) break;
+    }
     this.deleteInBatches(
       `DELETE FROM rotations
        WHERE idempotency_key IN (
