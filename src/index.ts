@@ -1,4 +1,4 @@
-import { allowedTopics, numberSetting, type Env } from "./env";
+import { allowedTopics, DELIVERY_BUDGET_MS, numberSetting, type Env } from "./env";
 import { configurationError } from "./config";
 import {
   canonicalAppleHash,
@@ -31,6 +31,7 @@ const ADMIN_REVOKE_FIELDS = new Set(["deployment_id"]);
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const requestId = crypto.randomUUID();
+    const deadline = Date.now() + DELIVERY_BUDGET_MS;
     try {
       const url = new URL(request.url);
       if (request.method === "POST" && url.pathname.startsWith("/v1/")) {
@@ -49,31 +50,31 @@ export default {
         return jsonResponse(200, { status: "ok" });
       }
       if (request.method === "GET" && url.pathname === "/readyz") {
-        const problem = configurationError(env);
+        const problem = await configurationError(env);
         return problem
           ? jsonResponse(503, { status: "not_ready", reason: problem })
           : jsonResponse(200, { status: "ready" });
       }
       if (request.method === "POST" && url.pathname === "/v1/deployments/register") {
-        return handleRegister(request, env, requestId);
+        return await handleRegister(request, env, requestId);
       }
       if (request.method === "POST" && url.pathname === "/v1/deployments/renew") {
-        return handleRenew(request, env, requestId);
+        return await handleRenew(request, env, requestId);
       }
       if (request.method === "POST" && url.pathname === "/v1/deployments/rotate") {
-        return handleRotate(request, env, requestId);
+        return await handleRotate(request, env, requestId);
       }
       if (request.method === "POST" && url.pathname === "/v1/deployments/revoke") {
-        return handleSelfRevoke(request, env, requestId);
+        return await handleSelfRevoke(request, env, requestId);
       }
       if (request.method === "POST" && url.pathname === "/v1/admin/deployments/revoke") {
-        return handleAdminRevoke(request, env, requestId);
+        return await handleAdminRevoke(request, env, requestId);
       }
       if (request.method === "POST" && url.pathname === "/v1/apple/send") {
-        return handleAppleSend(request, env, requestId);
+        return await handleAppleSend(request, env, requestId, deadline);
       }
       if (request.method === "POST" && url.pathname === "/v1/fcm/send") {
-        return handleFcmSend(request, env, requestId);
+        return await handleFcmSend(request, env, requestId, deadline);
       }
       return errorResponse(404, "not_found", "not found", requestId);
     } catch {
@@ -152,9 +153,13 @@ async function handleRotate(request: Request, env: Env, requestId: string): Prom
     expiresAt,
   );
   if (!rotation.ok || !rotation.metadata) {
-    const code = rotation.reason === "invalid_idempotency_key" ? "invalid_field" : "unauthorized";
-    const status = code === "invalid_field" ? 400 : 401;
-    return errorResponse(status, code, code === "unauthorized" ? "unauthorized" : "invalid Idempotency-Key", requestId);
+    if (rotation.reason === "disabled") {
+      return errorResponse(401, "deployment_disabled", "unauthorized", requestId);
+    }
+    if (rotation.reason === "invalid_idempotency_key") {
+      return errorResponse(400, "invalid_field", "invalid Idempotency-Key", requestId);
+    }
+    return errorResponse(401, "unauthorized", "unauthorized", requestId);
   }
   const rotated = newCapabilityClaims(env, claims.sub, rotation.metadata.generation, issuedAt, {
     iat: rotation.metadata.issuedAt,
@@ -199,7 +204,7 @@ async function handleAdminRevoke(request: Request, env: Env, requestId: string):
   return jsonResponse(200, { request_id: requestId, deployment_id: deploymentId, status: "revoked" });
 }
 
-async function handleAppleSend(request: Request, env: Env, requestId: string): Promise<Response> {
+async function handleAppleSend(request: Request, env: Env, requestId: string, deadline: number): Promise<Response> {
   // DeploymentObject.send performs the durable generation/revocation check in
   // the same call that owns idempotency. Avoid a separate authorization RPC on
   // the hot path: one push should require only one deployment-object request.
@@ -240,6 +245,7 @@ async function handleAppleSend(request: Request, env: Env, requestId: string): P
   const result = await env.DEPLOYMENTS.getByName(claims.sub).send({
     provider: "apple",
     generation: claims.ver,
+    deadline,
     idempotencyKey,
     payloadHash,
     requestId,
@@ -248,7 +254,7 @@ async function handleAppleSend(request: Request, env: Env, requestId: string): P
   return responseFromResult(result);
 }
 
-async function handleFcmSend(request: Request, env: Env, requestId: string): Promise<Response> {
+async function handleFcmSend(request: Request, env: Env, requestId: string, deadline: number): Promise<Response> {
   const claims = await verifyRequestToken(request, env, requestId);
   if (claims instanceof Response) return claims;
   // Capabilities issued before fcm:send existed carry only apns:send. Those
@@ -285,6 +291,7 @@ async function handleFcmSend(request: Request, env: Env, requestId: string): Pro
   const result = await env.DEPLOYMENTS.getByName(claims.sub).send({
     provider: "fcm",
     generation: claims.ver,
+    deadline,
     idempotencyKey,
     payloadHash,
     requestId,
@@ -321,7 +328,10 @@ async function requestCapability(
   const limited = await limitDeployment(env, claims.sub, requestId);
   if (limited) return limited;
   const authorization = await env.DEPLOYMENTS.getByName(claims.sub).authorizeGeneration(claims.ver);
-  if (!authorization.allowed) return errorResponse(401, "unauthorized", "unauthorized", requestId);
+  if (!authorization.allowed) {
+    const code = authorization.reason === "disabled" ? "deployment_disabled" : "unauthorized";
+    return errorResponse(401, code, "unauthorized", requestId);
+  }
   return claims;
 }
 
@@ -338,6 +348,15 @@ async function verifyRequestToken(
     return await verifyCapability(env, token, { ...options, requiredScope });
   } catch (error) {
     if (error instanceof CapabilityError && error.code === "token_expired") {
+      if (error.expiredClaims) {
+        const { sub, ver } = error.expiredClaims;
+        const limited = await limitDeployment(env, sub, requestId);
+        if (limited) return limited;
+        const status = await env.DEPLOYMENTS.getByName(sub).authorizeGeneration(ver);
+        if (status.reason === "disabled") {
+          return errorResponse(401, "deployment_disabled", "unauthorized", requestId);
+        }
+      }
       return errorResponse(401, "token_expired", "relay capability has expired", requestId);
     }
     return errorResponse(401, "unauthorized", "unauthorized", requestId);

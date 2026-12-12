@@ -41,6 +41,7 @@ export interface FcmSendRequest extends PushTarget {
 export type PushProvider = "apple" | "fcm";
 
 interface DeploymentSendBase {
+  deadline?: number;
   generation: number;
   idempotencyKey: string;
   payloadHash: string;
@@ -66,7 +67,7 @@ export interface RotationMetadata {
 
 export type ProviderSendResult =
   | { kind: "accepted"; messageId: string }
-  | { kind: "terminal"; messageId: string; reason: string }
+  | { kind: "terminal"; messageId: string; reason: string; invalidatedAt?: number }
   | { kind: "configuration"; messageId: string; reason: string }
   | {
       kind: "retryable";

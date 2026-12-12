@@ -1,7 +1,7 @@
 import { errorResponse } from "./http";
 import type { AppleSendRequest, FcmSendRequest, PushTarget } from "./types";
 
-const APNS_TOKEN = /^[0-9a-fA-F]{64,200}$/u;
+const APNS_TOKEN = /^[0-9a-fA-F]{64,256}$/u;
 const FCM_TOKEN = /^[A-Za-z0-9_:-]{64,512}$/u;
 const LONE_SURROGATE = /\p{Cs}/u;
 const PRINTABLE_ASCII = /^[\u0020-\u007e]+$/u;
@@ -65,13 +65,8 @@ export function validateAppleRequest(
 
   const topic = requiredString(object, "topic", requestId);
   if (topic instanceof Response) return topic;
-  const serverDeviceId = requiredString(object, "server_device_id", requestId);
-  if (serverDeviceId instanceof Response) return serverDeviceId;
-  const deliveryId = requiredString(object, "delivery_id", requestId);
-  if (deliveryId instanceof Response) return deliveryId;
-  if (serverDeviceId.length > 128 || deliveryId.length > 128) {
-    return errorResponse(400, "invalid_field", "opaque IDs must be 1-128 characters", requestId);
-  }
+  const ids = deliveryIds(object, requestId);
+  if (ids instanceof Response) return ids;
 
   const badge = object.badge;
   if (badge !== undefined && (!Number.isInteger(badge) || (badge as number) < 0 || (badge as number) > 9999)) {
@@ -87,8 +82,7 @@ export function validateAppleRequest(
     environment,
     topic,
     mode,
-    server_device_id: serverDeviceId,
-    delivery_id: deliveryId,
+    ...ids,
     ...(badge === undefined ? {} : { badge: badge as number }),
     ...(normalizedCollapseId === undefined ? {} : { collapse_id: normalizedCollapseId }),
     ...target,
@@ -116,13 +110,8 @@ export function validateFcmRequest(
     return errorResponse(400, "invalid_mode", "mode must be private_alert or background_wake", requestId);
   }
 
-  const serverDeviceId = requiredString(object, "server_device_id", requestId);
-  if (serverDeviceId instanceof Response) return serverDeviceId;
-  const deliveryId = requiredString(object, "delivery_id", requestId);
-  if (deliveryId instanceof Response) return deliveryId;
-  if (serverDeviceId.length > 128 || deliveryId.length > 128) {
-    return errorResponse(400, "invalid_field", "opaque IDs must be 1-128 characters", requestId);
-  }
+  const ids = deliveryIds(object, requestId);
+  if (ids instanceof Response) return ids;
 
   const normalizedCollapseId = normalizeCollapseId(object.collapse_id, requestId);
   if (normalizedCollapseId instanceof Response) return normalizedCollapseId;
@@ -132,26 +121,39 @@ export function validateFcmRequest(
   return {
     token,
     mode,
-    server_device_id: serverDeviceId,
-    delivery_id: deliveryId,
+    ...ids,
     ...(normalizedCollapseId === undefined ? {} : { collapse_id: normalizedCollapseId }),
     ...target,
   };
 }
 
-function validatePushTarget(object: Record<string, unknown>, requestId: string): PushTarget | Response {
-  const target: PushTarget = {};
-  for (const field of ["server_id", "profile_id"] as const) {
-    const value = object[field];
-    if (value === undefined) continue;
-    // A lone surrogate would hash as U+FFFD, so two different IDs could share an
-    // idempotency hash.
-    if (typeof value !== "string" || value.length === 0 || value.length > 128 || LONE_SURROGATE.test(value)) {
-      return errorResponse(400, "invalid_field", "opaque IDs must be 1-128 characters", requestId);
-    }
-    target[field] = value;
+function validId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 128 &&
+    value.trim() === value && !LONE_SURROGATE.test(value);
+}
+
+function deliveryIds(
+  object: Record<string, unknown>,
+  requestId: string,
+): Pick<FcmSendRequest, "server_device_id" | "delivery_id"> | Response {
+  const serverDeviceId = requiredString(object, "server_device_id", requestId);
+  if (serverDeviceId instanceof Response) return serverDeviceId;
+  const deliveryId = requiredString(object, "delivery_id", requestId);
+  if (deliveryId instanceof Response) return deliveryId;
+  if (!validId(serverDeviceId) || !validId(deliveryId)) {
+    return errorResponse(400, "invalid_field", "opaque IDs must be 1-128 characters", requestId);
   }
-  return target;
+
+  return { server_device_id: serverDeviceId, delivery_id: deliveryId };
+}
+
+function validatePushTarget(object: Record<string, unknown>, requestId: string): PushTarget | Response {
+  const { server_id, profile_id } = object;
+  if (server_id === undefined && profile_id === undefined) return {};
+  if (!validId(server_id) || !validId(profile_id)) {
+    return errorResponse(400, "invalid_field", "server_id and profile_id must be valid together", requestId);
+  }
+  return { server_id, profile_id };
 }
 
 function normalizeCollapseId(

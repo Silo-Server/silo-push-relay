@@ -82,3 +82,27 @@ describe.each(["apns", "fcm"] as const)("%s request timeout", (provider) => {
     }
   });
 });
+
+it.each(["apns", "fcm"] as const)("bounds %s error bodies while preserving status", async (provider) => {
+  let chunks = 0;
+  let cancelled = false;
+  const mock = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+    new Response(new ReadableStream({
+      pull(controller) {
+        if (chunks === 16) return controller.close();
+        controller.enqueue(new Uint8Array(8192));
+        chunks++;
+      },
+      cancel() { cancelled = true; },
+    }), { status: 429 }),
+  );
+  try {
+    const { result } = await send(provider);
+    expect(result).toMatchObject({ kind: "retryable", status: 429 });
+    if (provider === "fcm") expect(result).toMatchObject({ retryAfterSeconds: 60 });
+    expect(cancelled).toBe(true);
+    expect(chunks).toBeLessThan(16);
+  } finally {
+    mock.mockRestore();
+  }
+});

@@ -9,6 +9,7 @@ import {
   sha256,
   signCapability,
 } from "../src/crypto";
+import worker from "../src/index";
 import { sendToFCM } from "../src/fcm";
 import type { AppleSendRequest, FcmSendRequest, PushTarget } from "../src/types";
 
@@ -117,12 +118,6 @@ const PUSH_TARGET_CASES = (["background_wake", "private_alert"] as const).flatMa
     label: "with a push target",
     target: { server_id: "server:1", profile_id: "profile:1" },
     forwarded: { silo_server_id: "server:1", silo_profile_id: "profile:1" },
-  },
-  {
-    mode,
-    label: "with only a profile ID",
-    target: { profile_id: "profile:1" },
-    forwarded: { silo_profile_id: "profile:1" },
   },
 ]);
 
@@ -263,6 +258,11 @@ describe("relay worker", () => {
       const submit = (fields: Record<string, unknown>) =>
         sendTo(registration.api_key, crypto.randomUUID(), { ...base, ...fields });
       for (const fields of [
+        { server_id: "one" },
+        { profile_id: "one" },
+        { profile_id: " ", server_id: "a" },
+        { delivery_id: " " },
+        { server_device_id: "\uD800" },
         { server_id: "" },
         { profile_id: "p".repeat(129) },
         { server_id: 7 },
@@ -273,6 +273,10 @@ describe("relay worker", () => {
         const response = await submit(fields);
         expect(response.status).toBe(400);
         expect((await response.json<ErrorEnvelope>()).error.code).toBe("invalid_field");
+      }
+      if (provider === "apple") {
+        expect((await submit({ token: "a".repeat(256) })).status).toBe(200);
+        expect((await submit({ token: "a".repeat(257) })).status).toBe(400);
       }
       expect((await submit({ server_id: "s", profile_id: "p".repeat(128) })).status).toBe(200);
       expect((await submit({ server_id: "server-\u{1F600}", profile_id: "p" })).status).toBe(200);
@@ -307,7 +311,7 @@ describe("relay worker", () => {
         expect(headers.get("apns-priority")).toBe(mode === "background_wake" ? "5" : "10");
         expect(JSON.parse(String(init?.body))).toEqual({
           aps: mode === "background_wake"
-            ? { "content-available": 1, badge: 0 }
+            ? { "content-available": 1 }
             : {
                 "content-available": 1,
                 badge: 0,
@@ -340,6 +344,7 @@ describe("relay worker", () => {
         expect(fetchSpy).toHaveBeenCalledTimes(1);
         const { message } = JSON.parse(String(fetchSpy.mock.calls[0]?.[1]?.body));
         expect(message.notification).toBeUndefined();
+        expect(message.android.collapse_key).toBe(mode === "private_alert" ? undefined : body.delivery_id);
         expect(message.data).toEqual({
           silo_delivery_id: body.delivery_id,
           silo_mode: mode,
@@ -380,7 +385,7 @@ describe("relay worker", () => {
           { server_id: "server:2", profile_id: "profile:1" },
         ],
         [{}, { server_id: "server:1", profile_id: "profile:1" }],
-        [{ server_id: "shared" }, { profile_id: "shared" }],
+        [{ server_id: "a", profile_id: "b" }, { server_id: "b", profile_id: "a" }],
       ];
       for (const [first, retry] of pairs) {
         const key = crypto.randomUUID();
@@ -494,10 +499,12 @@ describe("relay worker", () => {
     const body = appleRequest(RETRY_TOKEN);
     const first = await send(registration.api_key, key, body);
     expect(first.status).toBe(503);
+    expect(first.headers.get("retry-after")).toBe("900");
     expect((await first.json<ErrorEnvelope>()).error.apns_id).toBe("retryable-apns-id");
+    expect((await send(registration.api_key, key, body)).status).toBe(503);
     const stub = env.DEPLOYMENTS.getByName(registration.deployment_id);
     await runInDurableObject(stub, (_instance, state) => {
-      state.storage.sql.exec("UPDATE idempotency SET cleanup_at = 1 WHERE key = ?", key);
+      state.storage.sql.exec("UPDATE idempotency SET cleanup_at = 1, updated_at = updated_at - 901 WHERE key = ?", key);
     });
     const second = await send(registration.api_key, key, body);
     expect(second.status).toBe(200);
@@ -517,7 +524,9 @@ describe("relay worker", () => {
     const first = await send(registration.api_key, key, body);
     const firstText = await first.text();
     expect(first.status).toBe(422);
-    expect((JSON.parse(firstText) as ErrorEnvelope).error.apns_id).toBe("terminal-apns-id");
+    expect(JSON.parse(firstText).error).toMatchObject({
+      apns_id: "terminal-apns-id", provider_reason: "Unregistered", device_action: "retire",
+    });
     const replay = await send(registration.api_key, key, body);
     expect(replay.status).toBe(422);
     expect(await replay.text()).toBe(firstText);
@@ -536,6 +545,9 @@ describe("relay worker", () => {
     expect(parsed.error.message).toContain("BadEnvironmentKeyIdInToken");
     expect(parsed.error.apns_id).toBe("configuration-apns-id");
     expect(first.headers.get("retry-after")).toBe("60");
+    await runInDurableObject(env.DEPLOYMENTS.getByName(registration.deployment_id), (_, state) => {
+      state.storage.sql.exec("UPDATE idempotency SET updated_at = updated_at - 61 WHERE key = ?", key);
+    });
 
     const retry = await send(registration.api_key, key, body);
     expect(retry.status).toBe(200);
@@ -654,7 +666,7 @@ describe("relay worker", () => {
         messageId: "",
         reason: "upstream_error",
         status: 503,
-        retryAfterSeconds: undefined,
+        retryAfterSeconds: 900,
       });
     } finally {
       fetchSpy.mockRestore();
@@ -1122,7 +1134,9 @@ describe("relay worker", () => {
       });
     expect((await revoke(registration.api_key)).status).toBe(200);
     expect((await revoke(registration.api_key)).status).toBe(200);
-    expect((await send(registration.api_key, crypto.randomUUID(), appleRequest())).status).toBe(401);
+    const response = await send(registration.api_key, crypto.randomUUID(), appleRequest());
+    expect(response.status).toBe(401);
+    expect((await response.json<ErrorEnvelope>()).error.code).toBe("deployment_disabled");
   });
 
   it("keeps self-revoke compatible with capabilities issued before the revoke scope", async () => {
@@ -1162,7 +1176,9 @@ describe("relay worker", () => {
       body: JSON.stringify({ deployment_id: registration.deployment_id }),
     });
     expect(revoked.status).toBe(200);
-    expect((await send(registration.api_key, crypto.randomUUID(), appleRequest())).status).toBe(401);
+    const response = await send(registration.api_key, crypto.randomUUID(), appleRequest());
+    expect(response.status).toBe(401);
+    expect((await response.json<ErrorEnvelope>()).error.code).toBe("deployment_disabled");
   });
 
   it("delivers FCM messages once and replays the stored response", async () => {
@@ -1224,16 +1240,17 @@ describe("relay worker", () => {
     expect(second.status).toBe(200);
   });
 
-  it("classifies FCM sender mismatches as configuration failures", async () => {
+  it("stops retrying an FCM sender mismatch without retiring the device", async () => {
     const registration = await register();
     const response = await sendFcm(registration.api_key, crypto.randomUUID(), {
       ...fcmRequest(FCM_CONFIGURATION_TOKEN),
     });
-    expect(response.status).toBe(502);
-    const parsed = await response.json<ErrorEnvelope>();
-    expect(parsed.error.code).toBe("upstream_auth_error");
-    expect(parsed.error.message).toContain("SENDER_ID_MISMATCH");
-    expect(response.headers.get("retry-after")).toBe("60");
+    expect(response.status).toBe(422);
+    expect((await response.json<ErrorEnvelope>()).error).toMatchObject({
+      code: "fcm_rejected",
+      provider_reason: "SENDER_ID_MISMATCH",
+      device_action: "keep",
+    });
   });
 
   it("refreshes a rejected Google access token and resends once", async () => {
@@ -1270,4 +1287,151 @@ describe("relay worker", () => {
     expect(limited.status).toBe(429);
     expect((await limited.json<ErrorEnvelope>()).error.code).toBe("device_rate_limited");
   });
+});
+
+it("reports a disabled deployment to renewal and Android callers", async () => {
+  const registration = await register();
+  await env.DEPLOYMENTS.getByName(registration.deployment_id).disable();
+  const renewal = await SELF.fetch("https://relay.test/v1/deployments/renew", {
+    method: "POST",
+    headers: { authorization: `Bearer ${registration.api_key}` },
+    body: "{}",
+  });
+  const android = await sendFcm(registration.api_key, crypto.randomUUID(), fcmRequest());
+  for (const response of [renewal, android]) {
+    expect(response.status).toBe(401);
+    expect((await response.json<ErrorEnvelope>()).error.code).toBe("deployment_disabled");
+  }
+});
+
+it("fails readiness and returns JSON when registration cannot sign", async () => {
+  const broken = { ...env, CAPABILITY_SIGNING_PRIVATE_KEY_PEM: "unusable" };
+  expect((await worker.fetch(new Request("https://relay.test/readyz"), broken)).status).toBe(503);
+  const res = await worker.fetch(new Request("https://relay.test/v1/deployments/register", {
+    method: "POST", body: "{}",
+  }), broken);
+  expect(res.status).toBe(500);
+  expect((await res.json<ErrorEnvelope>()).error).toMatchObject({
+    code: "internal_error", request_id: expect.any(String),
+  });
+});
+
+it.each([200, 403, 503])("keeps the recorded unknown outcome after a late %i", async (status) => {
+  const stub = env.DEPLOYMENTS.getByName(crypto.randomUUID());
+  await runInDurableObject(stub, async (instance, state) => {
+    const input = {
+      provider: "apple" as const, generation: 1, request: appleRequest(),
+      idempotencyKey: crypto.randomUUID(), requestId: "original", payloadHash: "hash",
+    };
+    let recorded;
+    const mock = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      state.storage.sql.exec("UPDATE idempotency SET updated_at = updated_at - 61");
+      recorded = await instance.send({ ...input, requestId: "retry" });
+      return Response.json({ reason: status === 403 ? "ExpiredProviderToken" : "" }, { status });
+    });
+    try {
+      const original = await instance.send(input);
+      expect(original.status).toBe(409);
+      expect(original).toEqual(recorded);
+      expect(mock).toHaveBeenCalledTimes(1);
+    } finally {
+      mock.mockRestore();
+    }
+  });
+});
+
+it("schedules cleanup before admitting a new dispatch", async () => {
+  const stub = env.DEPLOYMENTS.getByName(crypto.randomUUID());
+  await runInDurableObject(stub, async (instance, state) => {
+    const input = {
+      provider: "apple" as const, generation: 1, request: appleRequest(),
+      idempotencyKey: crypto.randomUUID(), requestId: "original", payloadHash: "hash",
+    };
+    const mock = vi.spyOn(state.storage, "setAlarm").mockRejectedValueOnce(new Error("unavailable"));
+    try {
+      await expect(instance.send(input)).rejects.toThrow();
+      expect(state.storage.sql.exec("SELECT key FROM idempotency").toArray()).toHaveLength(0);
+      expect((await instance.send(input)).status).toBe(200);
+      expect(await state.storage.getAlarm()).not.toBeNull();
+    } finally {
+      mock.mockRestore();
+    }
+  });
+});
+
+it("keeps the original deadline across an APNs refresh", async () => {
+  const stub = env.DEPLOYMENTS.getByName(crypto.randomUUID());
+  await runInDurableObject(stub, async (instance) => {
+    const deadline = Date.now() + 12_000;
+    const clock = vi.spyOn(Date, "now");
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      clock.mockReturnValue(deadline + 1);
+      return Response.json({ reason: "ExpiredProviderToken" }, { status: 403 });
+    });
+    try {
+      const input = {
+        provider: "apple" as const, generation: 1, request: appleRequest(),
+        idempotencyKey: crypto.randomUUID(), requestId: "original", payloadHash: "hash", deadline,
+      };
+      expect((await instance.send(input)).status).toBe(503);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      fetchSpy.mockRestore();
+      clock.mockRestore();
+    }
+  });
+});
+
+it("distinguishes Apple token expiry from a forbidden send and respects longer backoff", async () => {
+  const stub = env.DEPLOYMENTS.getByName(crypto.randomUUID());
+  await runInDurableObject(stub, async (instance) => {
+    const timestamp = Date.now() - 5000;
+    const mock = vi.spyOn(globalThis, "fetch")
+      .mockImplementationOnce(async () => Response.json({ reason: "ExpiredToken", timestamp }, { status: 410 }))
+      .mockImplementationOnce(async () => Response.json({ reason: "Forbidden" }, { status: 403 }))
+      .mockImplementationOnce(async () => new Response(null, {
+        status: 503, headers: { "retry-after": new Date(Date.now() + 1800000).toUTCString() },
+      }));
+    const deliver = () => instance.send({
+      provider: "apple", generation: 1, request: appleRequest(),
+      idempotencyKey: crypto.randomUUID(), requestId: "original", payloadHash: "hash",
+    });
+    try {
+      const expired = await deliver();
+      expect(JSON.parse(expired.body).error).toMatchObject({
+        provider_reason: "ExpiredToken", device_action: "retire", invalidated_at_ms: timestamp,
+      });
+      const forbidden = await deliver();
+      expect(forbidden.status).toBe(422);
+      expect(JSON.parse(forbidden.body).error.device_action).toBe("keep");
+      expect(Number((await deliver()).headers?.["retry-after"])).toBeGreaterThan(1790);
+    } finally {
+      mock.mockRestore();
+    }
+  });
+});
+
+it("does not renew or replay a rotation after the deployment is disabled", async () => {
+  const registration = await register();
+  const stub = env.DEPLOYMENTS.getByName(registration.deployment_id);
+  const now = Math.floor(Date.now() / 1000);
+  const key = crypto.randomUUID();
+  const rotate = () => SELF.fetch("https://relay.test/v1/deployments/rotate", {
+    method: "POST",
+    headers: { authorization: `Bearer ${registration.api_key}`, "idempotency-key": key },
+    body: "{}",
+  });
+  expect((await rotate()).status).toBe(200);
+  await stub.disable();
+  const expired = await signCapability(env, newCapabilityClaims(
+    env, registration.deployment_id, 2, now - 700_000,
+    { iat: now - 700_000, exp: now - 650_000, jti: crypto.randomUUID() },
+  ));
+  const renew = await SELF.fetch("https://relay.test/v1/deployments/renew", {
+    method: "POST", headers: { authorization: `Bearer ${expired}` }, body: "{}",
+  });
+  for (const response of [renew, await rotate()]) {
+    expect(response.status).toBe(401);
+    expect((await response.json<ErrorEnvelope>()).error.code).toBe("deployment_disabled");
+  }
 });

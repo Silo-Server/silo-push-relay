@@ -1,4 +1,4 @@
-import { parseRetryAfter } from "./apns";
+import { parseRetryAfter, readProviderBody } from "./http";
 import type { Env } from "./env";
 import { numberSetting } from "./env";
 import { fetchWithTimeout } from "./fetch-with-timeout";
@@ -10,7 +10,6 @@ const TERMINAL_ERROR_CODES = new Set(["UNREGISTERED", "INVALID_ARGUMENT"]);
 // Codes that indicate the relay's Firebase project or service account is
 // misconfigured rather than anything about the individual device.
 const CONFIGURATION_ERROR_CODES = new Set([
-  "SENDER_ID_MISMATCH",
   "PERMISSION_DENIED",
   "THIRD_PARTY_AUTH_ERROR",
 ]);
@@ -26,6 +25,7 @@ export async function sendToFCM(
   env: Env,
   request: FcmSendRequest,
   providerToken: ProviderToken,
+  remainingMs = Infinity,
 ): Promise<{ result: ProviderSendResult; expiredProviderToken?: string }> {
   let prepared: PreparedFCMRequest;
   try {
@@ -36,7 +36,7 @@ export async function sendToFCM(
 
   let raw: RawFCMResult;
   try {
-    raw = await fetchWithTimeout(prepared.url, prepared.init, prepared.timeoutMs, readFCMResponse);
+    raw = await fetchWithTimeout(prepared.url, prepared.init, Math.min(prepared.timeoutMs, remainingMs), readFCMResponse);
   } catch {
     return { result: { kind: "unknown", reason: "network_error" } };
   }
@@ -55,7 +55,7 @@ export async function sendToFCM(
       expiredProviderToken: providerToken.token,
     };
   }
-  if (CONFIGURATION_ERROR_CODES.has(raw.errorCode) || raw.status === 403) {
+  if (raw.errorCode !== "SENDER_ID_MISMATCH" && (CONFIGURATION_ERROR_CODES.has(raw.errorCode) || raw.status === 403)) {
     return {
       result: {
         kind: "configuration",
@@ -71,7 +71,7 @@ export async function sendToFCM(
         messageId: "",
         reason: raw.errorCode || "QUOTA_EXCEEDED",
         status: 429,
-        retryAfterSeconds: raw.retryAfterSeconds,
+        retryAfterSeconds: raw.retryAfterSeconds ?? 60,
       },
     };
   }
@@ -124,7 +124,11 @@ function prepareFCMRequest(
     android: {
       priority: request.mode === "background_wake" ? "NORMAL" : "HIGH",
       ttl: `${ttl}s`,
-      ...(request.collapse_id ? { collapse_key: request.collapse_id } : {}),
+      // Older senders use the unique delivery ID as the collapse key. Keep
+      // hashing that input, but reserve FCM's four slots for replaceable work.
+      ...(request.collapse_id &&
+        (request.mode !== "private_alert" || request.collapse_id !== request.delivery_id)
+        ? { collapse_key: request.collapse_id } : {}),
     },
   };
   return {
@@ -144,7 +148,7 @@ function prepareFCMRequest(
 async function readFCMResponse(response: Response): Promise<RawFCMResult> {
   let text = "";
   try {
-    text = (await response.text()).slice(0, 16 << 10);
+    text = await readProviderBody(response);
   } catch {
     // The status code alone still classifies retryability below.
   }
@@ -173,7 +177,7 @@ async function readFCMResponse(response: Response): Promise<RawFCMResult> {
   return {
     status: response.status,
     messageId,
-    errorCode,
+    errorCode: /^[A-Z0-9_]{1,64}$/u.test(errorCode) ? errorCode : "",
     retryAfterSeconds: parseRetryAfter(response.headers.get("retry-after")),
   };
 }

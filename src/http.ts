@@ -90,7 +90,7 @@ export async function strictJSON(
   return object;
 }
 
-async function readBoundedBody(request: Request, maxBytes: number): Promise<Uint8Array | undefined> {
+export async function readBoundedBody(request: Request | Response, maxBytes: number): Promise<Uint8Array | undefined> {
   if (!request.body) return new Uint8Array();
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -123,4 +123,22 @@ export function bearerToken(request: Request): string | undefined {
   const header = request.headers.get("authorization") ?? "";
   const match = /^Bearer ([^\s]+)$/i.exec(header);
   return match?.[1];
+}
+
+export async function readProviderBody(response: Response): Promise<string> {
+  const bytes = await readBoundedBody(response, 16 << 10);
+  return bytes ? new TextDecoder().decode(bytes) : "";
+}
+
+export function parseRetryAfter(value: string | null): number | undefined {
+  if (!value) return undefined;
+  if (/^\d+$/u.test(value)) {
+    const seconds = Number(value);
+    return Number.isSafeInteger(seconds) && seconds > 0 ? seconds : undefined;
+  }
+  const timestamp = Date.parse(value);
+  if (Number.isFinite(timestamp) && timestamp > Date.now()) {
+    return Math.ceil((timestamp - Date.now()) / 1000);
+  }
+  return undefined;
 }
