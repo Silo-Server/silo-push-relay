@@ -2,8 +2,9 @@ import { DurableObject } from "cloudflare:workers";
 
 import { sendToAPNs } from "./apns";
 import type { Env } from "./env";
-import { DELIVERY_BUDGET_MS, numberSetting } from "./env";
+import { DELIVERY_BUDGET_MS, MIN_RETENTION_SECONDS, numberSetting } from "./env";
 import { sendToFCM } from "./fcm";
+import { validDispatchIds } from "./validation";
 import { deliveryResult, deliveryUnknown, upstreamLabels } from "./delivery-result";
 import { beforeDeadline } from "./fetch-with-timeout";
 import { errorResult } from "./http";
@@ -205,11 +206,13 @@ export class DeploymentObject extends DurableObject<Env> {
 
   async send(input: DeploymentSendInput): Promise<RelayResult> {
     const deadline = input.deadline ?? Date.now() + DELIVERY_BUDGET_MS;
+    const canDispatch = validDispatchIds(input.request);
     const cleanupAt = Math.floor(Date.now() / 1000) + this.retentionSeconds();
-    if (this.cleanupAlarmAt === undefined || this.cleanupAlarmAt > this.cleanupAlarmTarget(cleanupAt)) {
+    if (canDispatch && (this.cleanupAlarmAt === undefined ||
+        this.cleanupAlarmAt > this.cleanupAlarmTarget(cleanupAt))) {
       await beforeDeadline(deadline, () => this.setCleanupAlarmAt(cleanupAt));
     }
-    const begin = this.begin(input);
+    const begin = this.begin(input, canDispatch);
     if (begin.kind === "response") return begin.response;
     const { nonce } = begin;
     const { tokenName, name } = upstreamLabels(input.provider);
@@ -256,7 +259,7 @@ export class DeploymentObject extends DurableObject<Env> {
     }
   }
 
-  private begin(input: DeploymentSendInput): BeginResult {
+  private begin(input: DeploymentSendInput, canDispatch: boolean): BeginResult {
     const now = Math.floor(Date.now() / 1000);
     return this.ctx.storage.transactionSync(() => {
       const authorized = this.authorizeGeneration(input.generation);
@@ -339,8 +342,20 @@ export class DeploymentObject extends DurableObject<Env> {
           );
           return { kind: "response", response: { status: 409, body, headers: {} } };
         }
+      }
 
-        const nonce = crypto.randomUUID();
+      // Look up completed, unknown and active requests before applying the
+      // newer dispatch contract. A legacy retry can never reserve another POST.
+      if (!canDispatch) {
+        return {
+          kind: "response",
+          response: errorResult(
+            400, "invalid_field", "IDs must be trimmed and routing IDs supplied together", input.requestId,
+          ),
+        };
+      }
+      const nonce = crypto.randomUUID();
+      if (existing) {
         this.ctx.storage.sql.exec(
           `UPDATE idempotency
            SET state = 'dispatching', nonce = ?, response_status = NULL, response_body = NULL,
@@ -354,7 +369,6 @@ export class DeploymentObject extends DurableObject<Env> {
         return { kind: "proceed", nonce };
       }
 
-      const nonce = crypto.randomUUID();
       this.ctx.storage.sql.exec(
         `INSERT INTO idempotency
          (key, payload_hash, state, nonce, created_at, updated_at, cleanup_at)
@@ -491,7 +505,7 @@ export class DeploymentObject extends DurableObject<Env> {
     return numberSetting(
       this.env.IDEMPOTENCY_RETENTION_SECONDS,
       "IDEMPOTENCY_RETENTION_SECONDS",
-      86_400,
+      MIN_RETENTION_SECONDS,
     );
   }
 

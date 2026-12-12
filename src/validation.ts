@@ -128,8 +128,17 @@ export function validateFcmRequest(
 }
 
 function validId(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0 && value.length <= 128 &&
-    value.trim() === value && !LONE_SURROGATE.test(value);
+  return typeof value === "string" && value.length > 0 && value.length <= 128 && !LONE_SURROGATE.test(value);
+}
+
+// Keep legacy IDs intact for the original digest. Only a stored outcome may
+// use the older shape. New work needs a target both mobile apps can resolve.
+export function validDispatchIds(request: AppleSendRequest | FcmSendRequest): boolean {
+  const { server_device_id, delivery_id, server_id, profile_id } = request;
+  if ((server_id === undefined) !== (profile_id === undefined)) return false;
+  return [server_device_id, delivery_id, server_id, profile_id].every(
+    (value) => value === undefined || value.trim() === value,
+  );
 }
 
 function deliveryIds(
@@ -149,9 +158,9 @@ function deliveryIds(
 
 function validatePushTarget(object: Record<string, unknown>, requestId: string): PushTarget | Response {
   const { server_id, profile_id } = object;
-  if (server_id === undefined && profile_id === undefined) return {};
-  if (!validId(server_id) || !validId(profile_id)) {
-    return errorResponse(400, "invalid_field", "server_id and profile_id must be valid together", requestId);
+  if ((server_id !== undefined && !validId(server_id)) ||
+      (profile_id !== undefined && !validId(profile_id))) {
+    return errorResponse(400, "invalid_field", "opaque IDs must be 1-128 characters", requestId);
   }
   return { server_id, profile_id };
 }

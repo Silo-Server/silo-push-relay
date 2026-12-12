@@ -48,11 +48,11 @@ unrelated alerts. A distinct explicit collapse key still groups updates.
 | `200 accepted` | Record provider acceptance. |
 | `401 deployment_disabled` | Pause delivery until an administrator registers again. |
 | `409 delivery_unknown` | Stop. The provider may have received the request. |
-| `422 apns_rejected` or `fcm_rejected` | End the attempt. Retire a matching device only for `device_action: retire`. |
+| `422 apns_rejected` or `fcm_rejected` | End the attempt. Check the device action or legacy reason before retiring a registration. |
 | `425 idempotency_in_progress` | Wait for the original attempt and retry with the same key. |
 | `429` or `5xx` | Respect `Retry-After` and the remaining replay window. Keep the key and deployment. |
 
-Rejections include `provider_reason` and `device_action` (`keep` or `retire`).
+New provider rejections include `provider_reason` and `device_action` (`keep` or `retire`).
 An APNs 410 may include `invalidated_at_ms` in Unix milliseconds. Compare it
 with the registration time before retiring the token. An Apple 5xx delays
 retry for at least 15 minutes. An FCM 429 without a delay defaults to one
@@ -62,6 +62,34 @@ The Worker budgets 12 seconds from request entry for provider work, including
 a possible credential refresh. `/healthz` reports liveness. `/readyz` checks
 configuration and local key operations without sending a push. Deployment
 verification requires a ready response.
+
+## Upgrade and rollback
+
+Set `IDEMPOTENCY_RETENTION_SECONDS` to at least `86400` in each Wrangler
+environment. Earlier builds accepted overrides as low as 60 seconds. Raise
+any shorter setting before upgrading. The sender can replay for up to
+23 hours and 55 minutes, so an earlier deletion could allow another push.
+Increasing retention cannot restore rows that have already been deleted.
+
+To look up a retained result, retry with the original key and fields, even
+if an earlier relay accepted just one routing ID. A matching recorded result
+replays unchanged. A partial target cannot start another dispatch. Changing
+the payload under the same key returns 422. A fresh key starts a new attempt
+and could duplicate a push.
+
+A retained 422 from an older relay has the original message and may lack
+`provider_reason`, `device_action` and `invalidated_at_ms`. Silo Server checks
+the provider's rejection code and falls back to its known device reasons in
+that message. An unrecognized rejection keeps the registration. The relay
+cannot reconstruct a missing invalidation time. A changed registration
+remains protected by the sender's database check during delivery.
+
+For rollback, keep the code that enforces stored provider delays. A build
+that treats every retryable row as immediately eligible can send early
+when a client lost the original response. If that code cannot be retained,
+pause sends before rollback. Resume only after restoring support for the
+stored delays or confirming that all outstanding delays have expired.
+A provider delay may exceed the ordinary retention window.
 
 ## Infrastructure
 
@@ -115,8 +143,7 @@ reserves a 24 hour replay window from the start of dispatch. A retryable
 outcome, another dispatch, or marking a stale dispatch unknown starts a new
 window. If a provider requires a longer wait, the retry record stays until
 that delay expires. Replays of completed results do not extend the window.
-Cleanup runs in batches
-at the next hour boundary. A delayed alarm or a backlog can keep a record
+Cleanup runs in batches at the next hour boundary. A delayed alarm or a backlog can keep a record
 longer. Live row deletion is separate from [Cloudflare recovery history](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#pitr-point-in-time-recovery-api).
 
 Each provider has a separate operational cache with one issued provider token,

@@ -1468,3 +1468,60 @@ it("keeps a longer provider delay across the normal cleanup window", async () =>
     }
   });
 });
+
+it.each(["apple", "fcm"] as const)(
+  "replays a retained %s result for a legacy partial target without authorizing a new dispatch",
+  async (provider) => {
+    const registration = await register();
+    const stub = env.DEPLOYMENTS.getByName(registration.deployment_id);
+    const submit = provider === "apple" ? send : sendFcm;
+    const body = provider === "apple"
+      ? { ...appleRequest(), profile_id: "profile" }
+      : { ...fcmRequest(), server_id: "server" };
+    const tokenHash = await sha256(body.token);
+    const hash = "topic" in body
+      ? await canonicalAppleHash(body, tokenHash)
+      : await canonicalFcmHash(body, tokenHash);
+    const key = crypto.randomUUID();
+    const original = provider === "apple"
+      ? { status: 200, body: '{"request_id":"original","apns_id":"one","status":"accepted"}' }
+      : {
+          status: 422,
+          body: '{"error":{"code":"fcm_rejected","message":"FCM rejected the notification: UNREGISTERED","request_id":"original"}}',
+        };
+    await runInDurableObject(stub, (_, state) => {
+      const now = Math.floor(Date.now() / 1000);
+      state.storage.sql.exec(
+        `INSERT INTO idempotency
+          (key, payload_hash, state, response_status, response_body, created_at, updated_at, cleanup_at)
+         VALUES (?, ?, 'done', ?, ?, ?, ?, ?)`,
+        key, hash, original.status, original.body, now, now, now + 86400,
+      );
+    });
+
+    const replay = await submit(registration.api_key, key, body);
+    expect(replay.status).toBe(original.status);
+    expect(await replay.text()).toBe(original.body);
+    const changed = await submit(registration.api_key, key, { ...body, delivery_id: "different" });
+    expect((await changed.json<ErrorEnvelope>()).error.code).toBe("idempotency_key_reuse");
+    expect((await submit(registration.api_key, crypto.randomUUID(), body)).status).toBe(400);
+    await runInDurableObject(stub, (_, state) => {
+      expect(state.storage.sql.exec("SELECT key FROM idempotency").toArray()).toHaveLength(1);
+      state.storage.sql.exec("UPDATE idempotency SET state = 'retryable', response_body = NULL");
+    });
+    expect((await submit(registration.api_key, key, body)).status).toBe(400);
+  },
+);
+
+it.each([
+  ["FCM_SEND_URL", "https://fcm.googleapis.com/?", "FCM_SEND_URL must be an HTTPS origin"],
+  ["FCM_SEND_URL", "https://fcm.googleapis.com/#", "FCM_SEND_URL must be an HTTPS origin"],
+  ["FCM_TOKEN_URL", "not-a-url", "FCM_TOKEN_URL must be an HTTPS URL"],
+  ["APNS_TEAM_ID", " ", "APNS_TEAM_ID is required"],
+  ["CAPABILITY_TTL_SECONDS", "60.5", "CAPABILITY_TTL_SECONDS must be an integer >= 60"],
+  ["IDEMPOTENCY_RETENTION_SECONDS", "3600", "IDEMPOTENCY_RETENTION_SECONDS must be an integer >= 86400"],
+])("identifies a bad %s setting without echoing the value", async (name, value, reason) => {
+  const response = await worker.fetch(new Request("https://relay.test/readyz"), { ...env, [name]: value });
+  expect(response.status).toBe(503);
+  expect(await response.json()).toEqual({ status: "not_ready", reason });
+});

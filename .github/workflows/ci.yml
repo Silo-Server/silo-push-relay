@@ -70,4 +70,10 @@ jobs:
           else
             url="https://push.dev.siloserver.org/readyz"
           fi
-          curl --fail --silent --show-error --retry 5 --retry-all-errors --retry-delay 2 "$url" | jq -e '.status == "ready"'
+          result="$RUNNER_TEMP/relay-readiness.json"
+          if ! curl --fail-with-body --silent --show-error --retry 5 --retry-all-errors --retry-delay 2 \
+            --output "$result" "$url"; then
+            jq -r 'select(.status == "not_ready") | .reason // "invalid_configuration"' "$result" >&2
+            exit 1
+          fi
+          jq -e '.status == "ready"' "$result"

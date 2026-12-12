@@ -106,7 +106,7 @@ function prepareFCMRequest(
   request: FcmSendRequest,
   accessToken: string,
 ): PreparedFCMRequest {
-  const origin = env.FCM_SEND_URL.replace(/\/$/u, "");
+  const origin = new URL(env.FCM_SEND_URL).origin;
   const url = `${origin}/v1/projects/${env.FCM_PROJECT_ID}/messages:send`;
   const ttl = numberSetting(env.FCM_TTL_SECONDS, "FCM_TTL_SECONDS", 1);
   const timeout = numberSetting(env.FCM_TIMEOUT_MS, "FCM_TIMEOUT_MS", 1);
