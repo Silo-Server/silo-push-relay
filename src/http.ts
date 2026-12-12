@@ -134,7 +134,9 @@ export function parseRetryAfter(value: string | null): number | undefined {
   if (!value) return undefined;
   if (/^\d+$/u.test(value)) {
     const seconds = Number(value);
-    return Number.isSafeInteger(seconds) && seconds > 0 ? seconds : undefined;
+    // Keep the eventual cleanup alarm within the JavaScript date range.
+    return Number.isSafeInteger(seconds) && seconds > 0 && Date.now() + seconds * 1000 < 8.64e15 - 3600000
+      ? seconds : undefined;
   }
   const timestamp = Date.parse(value);
   if (Number.isFinite(timestamp) && timestamp > Date.now()) {

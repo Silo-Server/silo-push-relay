@@ -1435,3 +1435,36 @@ it("does not renew or replay a rotation after the deployment is disabled", async
     expect((await response.json<ErrorEnvelope>()).error.code).toBe("deployment_disabled");
   }
 });
+
+it("keeps a longer provider delay across the normal cleanup window", async () => {
+  const stub = env.DEPLOYMENTS.getByName(crypto.randomUUID());
+  await runInDurableObject(stub, async (instance, state) => {
+    const input = {
+      provider: "apple" as const, generation: 1, request: appleRequest(),
+      idempotencyKey: crypto.randomUUID(), requestId: "original", payloadHash: "hash",
+    };
+    const mock = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response(null, { status: 503, headers: { "retry-after": "100000" } }),
+    );
+    const clock = vi.spyOn(Date, "now");
+    try {
+      const start = Math.floor(Date.now() / 1000) * 1000 + 900;
+      clock.mockReturnValue(start);
+      expect((await instance.send(input)).status).toBe(503);
+      clock.mockReturnValue(start + 90_000_000);
+      await instance.alarm();
+      const retry = await instance.send(input);
+      expect(mock).toHaveBeenCalledTimes(1);
+      expect(retry.status).toBe(503);
+      expect(Number(retry.headers?.["retry-after"])).toBeGreaterThanOrEqual(10_000);
+      clock.mockReturnValue(start + 99_999_999);
+      expect((await instance.send(input)).headers?.["retry-after"]).toBe("1");
+      clock.mockReturnValue(start + 100_001_000);
+      await instance.send(input);
+      expect(mock).toHaveBeenCalledTimes(2);
+    } finally {
+      clock.mockRestore();
+      mock.mockRestore();
+    }
+  });
+});

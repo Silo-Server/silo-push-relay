@@ -395,12 +395,16 @@ export class DeploymentObject extends DurableObject<Env> {
     // Persist provider backoff in case the caller loses the response. Keep the
     // original indexed deadline on the common success path.
     const retry = state === "retryable";
+    const delay = Number(response.headers?.["retry-after"] ?? 0);
+    // SQLite times are whole seconds. Round the start up so a retry on a
+    // second boundary can never shave time off a provider's minimum delay.
+    const updated = delay > 0 ? Math.ceil(Date.now() / 1000) : now;
     const written = this.ctx.storage.sql.exec(
       `UPDATE idempotency SET state = ?, nonce = NULL, response_status = ?, response_body = ?,
        response_headers = ?, updated_at = ?${retry ? ", cleanup_at = ?" : ""}
        WHERE key = ? AND state = 'dispatching' AND nonce = ?`,
-      state, response.status, response.body, JSON.stringify(response.headers ?? {}), now,
-      ...(retry ? [now + this.retentionSeconds()] : []),
+      state, response.status, response.body, JSON.stringify(response.headers ?? {}), updated,
+      ...(retry ? [updated + Math.max(delay, this.retentionSeconds())] : []),
       input.idempotencyKey, nonce,
     ).rowsWritten;
     return written ? response : this.recordedOutcome(input);

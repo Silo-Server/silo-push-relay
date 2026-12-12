@@ -113,7 +113,9 @@ The relay persists only the minimum state needed to operate safely:
 Rotation records become eligible for cleanup 24 hours after creation. A send
 reserves a 24 hour replay window from the start of dispatch. A retryable
 outcome, another dispatch, or marking a stale dispatch unknown starts a new
-window. Replays of completed results do not extend it. Cleanup runs in batches
+window. If a provider requires a longer wait, the retry record stays until
+that delay expires. Replays of completed results do not extend the window.
+Cleanup runs in batches
 at the next hour boundary. A delayed alarm or a backlog can keep a record
 longer. Live row deletion is separate from [Cloudflare recovery history](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#pitr-point-in-time-recovery-api).
 
