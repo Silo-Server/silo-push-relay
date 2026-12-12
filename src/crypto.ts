@@ -21,6 +21,7 @@ export class CapabilityError extends Error {
   constructor(
     readonly code: "unauthorized" | "token_expired",
     message: string,
+    readonly expiredClaims?: Pick<CapabilityClaims, "sub" | "ver">,
   ) {
     super(message);
   }
@@ -194,7 +195,7 @@ export async function verifyCapability(
   }
   const expiredBy = now - claims.exp;
   if (expiredBy > (options.allowExpiredSeconds ?? 0)) {
-    throw new CapabilityError("token_expired", "capability has expired");
+    throw new CapabilityError("token_expired", "capability has expired", { sub: claims.sub, ver: claims.ver });
   }
   if (options.requiredScope && !claims.scope.includes(options.requiredScope)) {
     throw new CapabilityError("unauthorized", "scope is not allowed");

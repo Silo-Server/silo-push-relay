@@ -9,7 +9,7 @@ describe("provider token refresh", () => {
     await stub.invalidate((await stub.getToken()).token);
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
       await new Promise((resolve) => setTimeout(resolve, 10));
-      return Response.json({ access_token: "shared-google-token" });
+      return Response.json({ expires_in: 3600, access_token: "shared-google-token" });
     });
     try {
       await runInDurableObject(stub, async (instance, state) => {
@@ -48,7 +48,7 @@ describe("provider token refresh", () => {
     let signal: AbortSignal | null | undefined;
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
       signal = init?.signal;
-      return Response.json({ access_token: "google-token-with-cleared-timeout" });
+      return Response.json({ expires_in: 3600, access_token: "google-token-with-cleared-timeout" });
     });
     try {
       await runInDurableObject(stub, async (_instance, state) => {
@@ -76,12 +76,49 @@ describe("provider token refresh", () => {
         expect(results.every((result) => result.status === "rejected")).toBe(true);
         expect(fetchSpy).toHaveBeenCalledTimes(1);
         expect(state.storage.sql.exec("SELECT token FROM provider_token").toArray()).toEqual([]);
-        fetchSpy.mockResolvedValue(Response.json({ access_token: "recovered-google-token" }));
+        fetchSpy.mockResolvedValue(Response.json({ expires_in: 3600, access_token: "recovered-google-token" }));
         expect((await instance.getToken()).token).toBe("recovered-google-token");
         expect(fetchSpy).toHaveBeenCalledTimes(2);
       });
     } finally {
       fetchSpy.mockRestore();
+    }
+  });
+});
+
+it("discards a persisted APNs token after the key ID changes", async () => {
+  const stub = env.PROVIDER_TOKENS.getByName(crypto.randomUUID());
+  await runInDurableObject(stub, async (instance, state) => {
+    const first = await instance.getToken();
+    const restored = new ProviderTokenObject(state, { ...env, APNS_KEY_ID: "TESTKEY002" });
+    expect((await restored.getToken()).token === first.token).toBe(false);
+  });
+});
+
+it("migrates the previous cache and respects a short Google token lifetime", async () => {
+  const stub = env.PROVIDER_TOKENS.getByName("fcm");
+  await runInDurableObject(stub, async (_, state) => {
+    state.storage.sql.exec(`
+      DROP TABLE provider_token;
+      CREATE TABLE provider_token (singleton INTEGER PRIMARY KEY, token TEXT, issued_at INTEGER);
+    `);
+    state.storage.sql.exec("INSERT INTO provider_token VALUES (1, 'old', ?)", Math.floor(Date.now() / 1000));
+    const mock = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      Response.json({ access_token: "fresh", expires_in: 120 }),
+    );
+    try {
+      const current = new ProviderTokenObject(state, env);
+      const first = await current.getToken();
+      expect(first.token).toBe("fresh");
+      const now = vi.spyOn(Date, "now").mockReturnValue((first.issuedAt + 121) * 1000);
+      try {
+        await current.getToken();
+        expect(mock).toHaveBeenCalledTimes(2);
+      } finally {
+        now.mockRestore();
+      }
+    } finally {
+      mock.mockRestore();
     }
   });
 });

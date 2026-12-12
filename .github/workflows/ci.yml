@@ -32,7 +32,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm run check
       - run: pnpm test
-      - run: pnpm exec wrangler deploy --dry-run
+      - run: pnpm exec wrangler deploy --dry-run --env=""
+      - run: pnpm exec wrangler deploy --dry-run --env development
 
   deploy:
     name: Deploy ${{ github.ref_name == 'production' && 'production' || 'development' }}
@@ -65,8 +66,14 @@ jobs:
       - name: Verify deployment health
         run: |
           if [[ "${GITHUB_REF_NAME}" == "production" ]]; then
-            url="https://push.siloserver.org/healthz"
+            url="https://push.siloserver.org/readyz"
           else
-            url="https://push.dev.siloserver.org/healthz"
+            url="https://push.dev.siloserver.org/readyz"
           fi
-          curl --fail --silent --show-error --retry 5 --retry-all-errors --retry-delay 2 "$url"
+          result="$RUNNER_TEMP/relay-readiness.json"
+          if ! curl --fail-with-body --silent --show-error --retry 5 --retry-all-errors --retry-delay 2 \
+            --output "$result" "$url"; then
+            jq -r 'select(.status == "not_ready") | .reason // "invalid_configuration"' "$result" >&2
+            exit 1
+          fi
+          jq -e '.status == "ready"' "$result"

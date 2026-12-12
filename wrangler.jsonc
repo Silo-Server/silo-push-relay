@@ -32,6 +32,7 @@
     "FCM_TTL_SECONDS": "900",
     "FCM_TIMEOUT_MS": "10000",
     "IDEMPOTENCY_DISPATCH_TIMEOUT_SECONDS": "60",
+    // Minimum 86400 seconds to cover Silo Server retries across the full replay window.
     "IDEMPOTENCY_RETENTION_SECONDS": "86400"
   },
   "ratelimits": [
@@ -134,6 +135,7 @@
         "FCM_TTL_SECONDS": "900",
         "FCM_TIMEOUT_MS": "10000",
         "IDEMPOTENCY_DISPATCH_TIMEOUT_SECONDS": "60",
+        // Minimum 86400 seconds to cover Silo Server retries across the full replay window.
         "IDEMPOTENCY_RETENTION_SECONDS": "86400"
       },
       "ratelimits": [

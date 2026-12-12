@@ -1,3 +1,4 @@
+import { parseRetryAfter, readProviderBody } from "./http";
 import type { Env } from "./env";
 import { numberSetting } from "./env";
 import { fetchWithTimeout } from "./fetch-with-timeout";
@@ -13,13 +14,13 @@ const CONFIGURATION_REASONS = new Set([
   "BadEnvironmentKeyInToken",
   "InvalidProviderToken",
   "MissingProviderToken",
-  "Forbidden",
   "TopicDisallowed",
 ]);
 
 interface RawAPNsResult {
   status: number;
   apnsId: string;
+  invalidatedAt?: number;
   reason: string;
   retryAfterSeconds?: number;
 }
@@ -28,6 +29,7 @@ export async function sendToAPNs(
   env: Env,
   request: AppleSendRequest,
   providerToken: ProviderToken,
+  remainingMs = Infinity,
 ): Promise<{ result: ProviderSendResult; expiredProviderToken?: string }> {
   let prepared: PreparedAPNsRequest;
   try {
@@ -38,7 +40,7 @@ export async function sendToAPNs(
 
   let raw: RawAPNsResult;
   try {
-    raw = await fetchWithTimeout(prepared.url, prepared.init, prepared.timeoutMs, readAPNsResponse);
+    raw = await fetchWithTimeout(prepared.url, prepared.init, Math.min(prepared.timeoutMs, remainingMs), readAPNsResponse);
   } catch {
     return { result: { kind: "unknown", reason: "network_error" } };
   }
@@ -57,7 +59,7 @@ export async function sendToAPNs(
       expiredProviderToken: providerToken.token,
     };
   }
-  if (CONFIGURATION_REASONS.has(raw.reason) || raw.status === 403) {
+  if (raw.reason !== "Forbidden" && (CONFIGURATION_REASONS.has(raw.reason) || raw.status === 403)) {
     return {
       result: {
         kind: "configuration",
@@ -83,6 +85,7 @@ export async function sendToAPNs(
         kind: "terminal",
         messageId: raw.apnsId,
         reason: raw.reason || `http_${raw.status}`,
+        ...(raw.invalidatedAt === undefined ? {} : { invalidatedAt: raw.invalidatedAt }),
       },
     };
   }
@@ -92,7 +95,7 @@ export async function sendToAPNs(
       messageId: raw.apnsId,
       reason: raw.reason || "upstream_error",
       status: 503,
-      retryAfterSeconds: raw.retryAfterSeconds,
+      retryAfterSeconds: Math.max(900, raw.retryAfterSeconds ?? 0),
     },
   };
 }
@@ -140,21 +143,29 @@ function prepareAPNsRequest(
 async function readAPNsResponse(response: Response): Promise<RawAPNsResult> {
   let text = "";
   try {
-    text = (await response.text()).slice(0, 16 << 10);
+    text = await readProviderBody(response);
   } catch {
     // Response headers already prove whether APNs accepted or rejected the request.
   }
   let reason = "";
+  let invalidatedAt: number | undefined;
   if (text) {
     try {
-      const parsed = JSON.parse(text) as { reason?: unknown };
-      if (typeof parsed.reason === "string") reason = parsed.reason;
+      const parsed = JSON.parse(text) as { reason?: unknown; timestamp?: unknown };
+      if (typeof parsed.reason === "string" && /^[A-Za-z0-9_]{1,64}$/u.test(parsed.reason)) {
+        reason = parsed.reason;
+      }
+      if (response.status === 410 && typeof parsed.timestamp === "number" &&
+          Number.isSafeInteger(parsed.timestamp) && parsed.timestamp > 0 && parsed.timestamp <= Date.now()) {
+        invalidatedAt = parsed.timestamp;
+      }
     } catch {
       // APNs sometimes returns an empty/non-JSON proxy response. Status still controls retryability.
     }
   }
   return {
     status: response.status,
+    invalidatedAt,
     apnsId: response.headers.get("apns-id") ?? "",
     reason,
     retryAfterSeconds: parseRetryAfter(response.headers.get("retry-after")),
@@ -167,7 +178,6 @@ function buildPayload(request: AppleSendRequest): {
   priority: string;
 } {
   const aps: Record<string, unknown> = { "content-available": 1 };
-  if (request.badge !== undefined) aps.badge = request.badge;
   const payload: Record<string, unknown> = {
     aps,
     silo_delivery_id: request.delivery_id,
@@ -177,19 +187,9 @@ function buildPayload(request: AppleSendRequest): {
   if (request.mode === "background_wake") {
     return { body: JSON.stringify(payload), pushType: "background", priority: "5" };
   }
+  if (request.badge !== undefined) aps.badge = request.badge;
   aps.alert = { title: "Silo", body: "New notification available" };
   aps["mutable-content"] = 1;
   aps.sound = "default";
   return { body: JSON.stringify(payload), pushType: "alert", priority: "10" };
-}
-
-export function parseRetryAfter(value: string | null): number | undefined {
-  if (!value) return undefined;
-  const seconds = Number(value);
-  if (Number.isFinite(seconds) && seconds > 0) return Math.ceil(seconds);
-  const timestamp = Date.parse(value);
-  if (Number.isFinite(timestamp) && timestamp > Date.now()) {
-    return Math.ceil((timestamp - Date.now()) / 1000);
-  }
-  return undefined;
 }

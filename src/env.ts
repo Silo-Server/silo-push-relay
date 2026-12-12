@@ -41,10 +41,18 @@ export interface Env {
   ADMIN_TOKEN: string;
 }
 
+// Leave room for edge routing and the reply before the sender’s 15 second timeout.
+export const DELIVERY_BUDGET_MS = 12_000;
+// The server may replay at any point within 23 hours and 55 minutes.
+export const MIN_RETENTION_SECONDS = 86_400;
+
+// Safe readiness diagnostics contain only setting names and fixed constraints.
+export class SettingError extends Error {}
+
 export function numberSetting(value: string, name: string, minimum = 0): number {
   const parsed = Number(value);
-  if (!Number.isFinite(parsed) || parsed < minimum) {
-    throw new Error(`${name} must be a number >= ${minimum}`);
+  if (!value?.trim() || !Number.isSafeInteger(parsed) || parsed < minimum) {
+    throw new SettingError(`${name} must be an integer >= ${minimum}`);
   }
   return parsed;
 }
