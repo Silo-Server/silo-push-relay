@@ -869,6 +869,7 @@ describe("relay worker", () => {
     expect((await response.json<ErrorEnvelope>()).error.code).toBe("token_expired");
   });
 
+  // Each burst makes up to 1,000 sequential calls and can repeat across a window boundary.
   it("enforces Cloudflare registration, deployment, and device limits", async () => {
     const registrationLimited = await limitBurst(60, async () => {
       const registrationClient = crypto.randomUUID();
@@ -938,7 +939,7 @@ describe("relay worker", () => {
     expect((await deviceLimited.json<ErrorEnvelope>()).error.code).toBe(
       "device_rate_limited",
     );
-  });
+  }, 30_000);
 
   it("rotates credentials idempotently without storing the bearer", async () => {
     const registration = await register();
