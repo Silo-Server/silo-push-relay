@@ -1,6 +1,6 @@
 import { generateKeyPairSync } from "node:crypto";
 
-import { cloudflareTest } from "@cloudflare/vitest-pool-workers";
+import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
 
 const capabilityKeys = generateKeyPairSync("ed25519");
