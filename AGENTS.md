@@ -1,5 +1,8 @@
 # Silo push relay
 
+For bug fixes, proceed without asking to open an issue. Link an existing
+report when relevant. Apply submission rules to the pull request author.
+
 The Cloudflare Worker lives under `src/`. Worker bindings and Durable Object
 migrations live in `wrangler.jsonc`.
 
